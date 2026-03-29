@@ -1,0 +1,79 @@
+# health_check.yml — Verificación de salud post-deploy
+#
+# Se ejecuta:
+#   - Manualmente (workflow_dispatch) con URL del deploy
+#   - Opcionalmente después de un deploy exitoso (via workflow_call)
+#
+# Comprueba:
+#   - GET /health → status: ok
+#   - POST /chat  → recibe respuesta válida (stream o JSON)
+
+name: Health Check Post-Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_url:
+        description: "URL base de la API (ej: https://mi-api.example.com)"
+        required: true
+        default: "http://localhost:8000"
+  workflow_call:
+    inputs:
+      api_url:
+        description: "URL base de la API"
+        required: true
+        type: string
+
+jobs:
+  health-check:
+    name: Verificar salud de la API
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Esperar que la API levante
+        run: sleep 10
+
+      - name: GET /health
+        run: |
+          RESPONSE=$(curl -sf "${{ inputs.api_url }}/health" \
+            -H "Accept: application/json" \
+            --max-time 15)
+          echo "Response: $RESPONSE"
+          STATUS=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('status','error'))")
+          echo "Status: $STATUS"
+          if [ "$STATUS" != "ok" ] && [ "$STATUS" != "degraded" ]; then
+            echo "ERROR: /health retornó status=$STATUS"
+            exit 1
+          fi
+          echo "Health check OK: $STATUS"
+
+      - name: POST /chat (smoke test)
+        run: |
+          RESPONSE=$(curl -sf "${{ inputs.api_url }}/chat" \
+            -X POST \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json" \
+            -d '{"message": "hola, funcionas?", "stream": false}' \
+            --max-time 60)
+          echo "Response: $RESPONSE"
+          # Verificar que tiene campo 'response'
+          HAS_RESPONSE=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print('ok' if 'response' in d else 'missing')" 2>/dev/null || echo "error")
+          if [ "$HAS_RESPONSE" != "ok" ]; then
+            echo "ERROR: /chat no retornó campo 'response'"
+            exit 1
+          fi
+          echo "Chat smoke test OK"
+
+      - name: GET /metrics
+        run: |
+          RESPONSE=$(curl -sf "${{ inputs.api_url }}/metrics" \
+            -H "Accept: application/json" \
+            --max-time 10)
+          echo "Response: $RESPONSE"
+          HAS_TOTAL=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print('ok' if 'total_queries' in d else 'missing')" 2>/dev/null || echo "error")
+          if [ "$HAS_TOTAL" != "ok" ]; then
+            echo "ERROR: /metrics no tiene campo 'total_queries'"
+            exit 1
+          fi
+          echo "Metrics check OK"

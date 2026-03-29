@@ -1,0 +1,265 @@
+version: "3.9"
+
+# =============================================================================
+# AGENTE RECLAMOS — Docker Compose
+#
+# SERVICIOS ACTIVOS (v1.0 MVP):
+#   - qdrant:   Base de datos vectorial
+#   - api:      FastAPI application
+#
+# SERVICIOS COMENTADOS (para escala — ver plan_migracion.md):
+#   - redis:      FAQ cache at scale (Migración 2)
+#   - postgres:   DB relacional para multi-instancia (Migración 7)
+#   - prometheus: Métricas time-series (Migración 6)
+#   - grafana:    Dashboard de métricas (Migración 6)
+#   - nginx:      Load balancer (Migración 7)
+# =============================================================================
+
+networks:
+  agente_net:
+    driver: bridge
+
+volumes:
+  qdrant_storage:
+    driver: local
+  qdrant_snapshots:
+    driver: local
+  # redis_data:         # Descomentar en Migración 2
+  # postgres_data:      # Descomentar en Migración 7
+  # prometheus_data:    # Descomentar en Migración 6
+  # grafana_data:       # Descomentar en Migración 6
+
+# =============================================================================
+# SERVICIOS ACTIVOS
+# =============================================================================
+services:
+
+  # ---------------------------------------------------------------------------
+  # QDRANT — Vector Database
+  # Docs: https://qdrant.tech/documentation/
+  # Dashboard: http://localhost:6333/dashboard
+  # ---------------------------------------------------------------------------
+  qdrant:
+    image: qdrant/qdrant:v1.9.2
+    container_name: agente_qdrant
+    restart: unless-stopped
+    ports:
+      - "6333:6333"   # REST API + Dashboard
+      - "6334:6334"   # gRPC (para clientes de alto rendimiento)
+    volumes:
+      - qdrant_storage:/qdrant/storage       # Datos persistentes
+      - qdrant_snapshots:/qdrant/snapshots   # Backups/snapshots
+      - ./data/backups:/qdrant/backups       # Backups accesibles desde host
+    environment:
+      - QDRANT__SERVICE__GRPC_PORT=6334
+      - QDRANT__SERVICE__HTTP_PORT=6333
+      # Habilitar CORS para el dashboard
+      - QDRANT__SERVICE__ENABLE_CORS=true
+      # Límite de memoria para colecciones en RAM (ajustar según RAM disponible)
+      - QDRANT__STORAGE__ON_DISK_PAYLOAD=true
+    networks:
+      - agente_net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # API — FastAPI Application
+  # Swagger UI: http://localhost:8000/docs
+  # ReDoc: http://localhost:8000/redoc
+  # ---------------------------------------------------------------------------
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: agente_api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data               # SQLite + CSV + backups
+      - ./logs:/app/logs               # Logs persistentes en host
+      - ./data/conversations:/app/data/conversations  # Memoria de sesiones
+    environment:
+      # LLM Configuration
+      - LLM_PROVIDER=${LLM_PROVIDER:-huggingface}
+      - LLM_MODEL=${LLM_MODEL:-Qwen/Qwen2.5-Coder-32B-Instruct}
+      - HF_TOKEN=${HF_TOKEN}
+
+      # Qdrant
+      - QDRANT_URL=http://qdrant:6333
+      - QDRANT_COLLECTION=${QDRANT_COLLECTION:-reclamos}
+
+      # Embedding
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+
+      # Database
+      - DB_PATH=/app/data/reclamos.db
+      - FAQ_BACKEND=${FAQ_BACKEND:-sqlite}
+      - FAQ_CACHE_TTL_DAYS=${FAQ_CACHE_TTL_DAYS:-30}
+      - FAQ_SIMILARITY_THRESHOLD=${FAQ_SIMILARITY_THRESHOLD:-0.90}
+
+      # Memory
+      - MEMORY_PATH=/app/data/conversations
+      - MEMORY_WINDOW_SIZE=${MEMORY_WINDOW_SIZE:-20}
+
+      # Logging
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_PATH=/app/logs
+
+      # LangSmith (opcional — si no se configura, el agente funciona igual)
+      - LANGSMITH_API_KEY=${LANGSMITH_API_KEY:-}
+      - LANGSMITH_PROJECT=${LANGSMITH_PROJECT:-agente-reclamos}
+      - LANGSMITH_TRACING=${LANGSMITH_TRACING:-false}
+
+      # Localidad (para multi-localidad futura)
+      - CIUDAD=${CIUDAD:-Ciudad}
+      - LOCALIDAD_DESCRIPCION=${LOCALIDAD_DESCRIPCION:-}
+
+      # Autenticación (deshabilitada en v1.0)
+      - REQUIRE_AUTH=${REQUIRE_AUTH:-false}
+
+      # Redis (comentado hasta Migración 2)
+      # - REDIS_URL=redis://redis:6379
+
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    networks:
+      - agente_net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+# =============================================================================
+# SERVICIOS COMENTADOS — PARA ESCALA
+# Descomentar según el plan de migración correspondiente
+# =============================================================================
+
+  # ---------------------------------------------------------------------------
+  # REDIS — FAQ Cache at Scale (Migración 2)
+  # Descomentar cuando: volumen > 1000 queries/día o múltiples instancias API
+  # Instrucciones: ver plan_migracion.md → Migración 2
+  # ---------------------------------------------------------------------------
+  # redis:
+  #   image: redis:7.2-alpine
+  #   container_name: agente_redis
+  #   restart: unless-stopped
+  #   ports:
+  #     - "6379:6379"
+  #   volumes:
+  #     - redis_data:/data
+  #   command: >
+  #     redis-server
+  #     --appendonly yes
+  #     --appendfsync everysec
+  #     --maxmemory 512mb
+  #     --maxmemory-policy allkeys-lru
+  #     --save 900 1
+  #     --save 300 10
+  #   networks:
+  #     - agente_net
+  #   healthcheck:
+  #     test: ["CMD", "redis-cli", "ping"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 3
+
+  # ---------------------------------------------------------------------------
+  # POSTGRESQL — DB Relacional para Multi-instancia (Migración 7)
+  # Descomentar cuando: múltiples instancias API con escrituras concurrentes
+  # Reemplaza SQLite. Instrucciones: ver plan_migracion.md → Migración 7
+  # ---------------------------------------------------------------------------
+  # postgres:
+  #   image: postgres:16-alpine
+  #   container_name: agente_postgres
+  #   restart: unless-stopped
+  #   ports:
+  #     - "5432:5432"
+  #   volumes:
+  #     - postgres_data:/var/lib/postgresql/data
+  #     - ./scripts/sql/init_postgres.sql:/docker-entrypoint-initdb.d/init.sql
+  #   environment:
+  #     - POSTGRES_DB=${POSTGRES_DB:-agente_reclamos}
+  #     - POSTGRES_USER=${POSTGRES_USER:-agente}
+  #     - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-changeme_in_production}
+  #   networks:
+  #     - agente_net
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agente}"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5
+
+  # ---------------------------------------------------------------------------
+  # PROMETHEUS — Métricas Time-Series (Migración 6)
+  # Dashboard: http://localhost:9090
+  # Descomentar cuando se quiera observabilidad con métricas visuales
+  # ---------------------------------------------------------------------------
+  # prometheus:
+  #   image: prom/prometheus:v2.51.0
+  #   container_name: agente_prometheus
+  #   restart: unless-stopped
+  #   ports:
+  #     - "9090:9090"
+  #   volumes:
+  #     - prometheus_data:/prometheus
+  #     - ./ci/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+  #   command:
+  #     - '--config.file=/etc/prometheus/prometheus.yml'
+  #     - '--storage.tsdb.path=/prometheus'
+  #     - '--storage.tsdb.retention.time=30d'
+  #     - '--web.enable-lifecycle'
+  #   networks:
+  #     - agente_net
+  #   depends_on:
+  #     - api
+
+  # ---------------------------------------------------------------------------
+  # GRAFANA — Dashboard de Métricas (Migración 6)
+  # Dashboard: http://localhost:3000 (admin/admin por defecto)
+  # Descomentar junto con Prometheus
+  # ---------------------------------------------------------------------------
+  # grafana:
+  #   image: grafana/grafana:10.4.0
+  #   container_name: agente_grafana
+  #   restart: unless-stopped
+  #   ports:
+  #     - "3000:3000"
+  #   volumes:
+  #     - grafana_data:/var/lib/grafana
+  #     - ./ci/grafana_dashboard.json:/var/lib/grafana/dashboards/agent.json:ro
+  #     - ./ci/grafana_provisioning:/etc/grafana/provisioning:ro
+  #   environment:
+  #     - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+  #     - GF_USERS_ALLOW_SIGN_UP=false
+  #   networks:
+  #     - agente_net
+  #   depends_on:
+  #     - prometheus
+
+  # ---------------------------------------------------------------------------
+  # NGINX — Load Balancer / Reverse Proxy (Migración 7)
+  # Descomentar cuando: múltiples instancias de la API
+  # Con este servicio activo, la API queda en http://localhost:80
+  # ---------------------------------------------------------------------------
+  # nginx:
+  #   image: nginx:1.25-alpine
+  #   container_name: agente_nginx
+  #   restart: unless-stopped
+  #   ports:
+  #     - "80:80"
+  #     - "443:443"
+  #   volumes:
+  #     - ./ci/nginx.conf:/etc/nginx/nginx.conf:ro
+  #     - ./ci/ssl:/etc/nginx/ssl:ro   # Certificados SSL
+  #   networks:
+  #     - agente_net
+  #   depends_on:
+  #     - api

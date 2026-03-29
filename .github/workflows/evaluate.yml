@@ -1,0 +1,172 @@
+# evaluate.yml — Pipeline de evaluación del agente de reclamos
+#
+# Se ejecuta en:
+#   - Push a main/master
+#   - Pull request hacia main/master
+#   - Manualmente (workflow_dispatch)
+#
+# Falla si:
+#   - tool_accuracy < 0.75  (EVAL_MIN_TOOL_ACCURACY)
+#   - answer_relevance < 0.70 (EVAL_MIN_ANSWER_RELEVANCE)
+#
+# Artefactos:
+#   - reports/eval_latest.json (30 días de retención)
+
+name: Evaluación del Agente
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      category:
+        description: "Categoría a evaluar (vacío = todas)"
+        required: false
+        type: choice
+        options: ["", "semantica", "estadisticas", "fecha", "proximidad"]
+      no_cache:
+        description: "Limpiar FAQ cache antes de evaluar"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  evaluate:
+    name: Evaluar agente
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      qdrant:
+        image: qdrant/qdrant:latest
+        ports:
+          - 6333:6333
+          - 6334:6334
+        options: >-
+          --health-cmd "curl -f http://localhost:6333/healthz || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      # ── Setup ──────────────────────────────────────────────────────────────
+      - name: Checkout código
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      # ── Variables de entorno para CI ───────────────────────────────────────
+      - name: Configurar entorno CI
+        run: |
+          cat > .env << 'EOF'
+          LLM_PROVIDER=huggingface
+          LLM_MODEL=Qwen/Qwen2.5-Coder-32B-Instruct
+          HF_TOKEN=${{ secrets.HF_TOKEN }}
+          QDRANT_URL=http://localhost:6333
+          QDRANT_COLLECTION=reclamos
+          EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+          DB_PATH=data/reclamos.db
+          CSV_PATH=data/reclamos_sinteticos.csv
+          FAQ_BACKEND=sqlite
+          FAQ_CACHE_TTL_DAYS=30
+          FAQ_SIMILARITY_THRESHOLD=0.90
+          MEMORY_PATH=data/conversations
+          MEMORY_WINDOW_SIZE=20
+          LOG_LEVEL=WARNING
+          LOG_PATH=logs
+          LANGSMITH_TRACING=false
+          CIUDAD=la ciudad
+          REQUIRE_AUTH=false
+          INDEX_STATE_PATH=data/.index_state.json
+          EVAL_REPORTS_PATH=reports
+          EVAL_MIN_TOOL_ACCURACY=0.75
+          EVAL_MIN_ANSWER_RELEVANCE=0.70
+          EOF
+
+      # ── Inicializar datos ──────────────────────────────────────────────────
+      - name: Inicializar SQLite y cargar CSV
+        run: python scripts/init_db.py
+
+      - name: Indexar reclamos en Qdrant
+        run: python scripts/reindex.py --full
+
+      # ── Evaluación ────────────────────────────────────────────────────────
+      - name: Ejecutar evaluación
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONPATH: .
+        run: |
+          ARGS=""
+          if [ -n "${{ github.event.inputs.category }}" ]; then
+            ARGS="$ARGS --category ${{ github.event.inputs.category }}"
+          fi
+          if [ "${{ github.event.inputs.no_cache }}" = "true" ]; then
+            ARGS="$ARGS --no-cache"
+          fi
+          python scripts/run_evaluation.py $ARGS
+        # exit 1 si fallan los umbrales → el job falla → PR bloqueado
+
+      # ── Publicar reporte ──────────────────────────────────────────────────
+      - name: Subir reporte de evaluación
+        uses: actions/upload-artifact@v4
+        if: always()   # subir incluso si la evaluación falló
+        with:
+          name: eval-report-${{ github.run_number }}
+          path: reports/eval_latest.json
+          retention-days: 30
+
+      # ── Comentario en PR ──────────────────────────────────────────────────
+      - name: Comentar resultados en PR
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let report;
+            try {
+              report = JSON.parse(fs.readFileSync('reports/eval_latest.json', 'utf8'));
+            } catch (e) {
+              console.log('No se pudo leer el reporte:', e);
+              return;
+            }
+            const s = report.summary;
+            const th = report.thresholds;
+            const status = th.overall_pass ? '✅ PASS' : '❌ FAIL';
+            const body = `## Evaluación del Agente ${status}
+
+            | Métrica | Valor | Umbral | Estado |
+            |---------|-------|--------|--------|
+            | Tool Accuracy | ${(s.tool_accuracy * 100).toFixed(1)}% | 75% | ${th.tool_accuracy_pass ? '✅' : '❌'} |
+            | Answer Relevance | ${(s.answer_relevance * 100).toFixed(1)}% | 70% | ${th.answer_relevance_pass ? '✅' : '❌'} |
+            | Latencia P95 | ${s.latency_p95_ms}ms | — | — |
+            | Cache Hit Rate | ${(s.cache_hit_rate * 100).toFixed(1)}% | — | — |
+            | Error Rate | ${(s.error_rate * 100).toFixed(1)}% | — | — |
+
+            **Casos evaluados:** ${s.total_cases} | **Errores:** ${s.errors}
+
+            <details><summary>Por categoría</summary>
+
+            ${Object.entries(report.by_category).map(([cat, data]) =>
+              `- **${cat}**: tool_acc=${data.tool_accuracy != null ? (data.tool_accuracy * 100).toFixed(1) + '%' : 'N/A'}, relevance=${(data.answer_relevance * 100).toFixed(1)}%, n=${data.n}`
+            ).join('\n')}
+
+            </details>`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
